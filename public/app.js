@@ -25,6 +25,15 @@ const searchForm = document.getElementById('searchForm');
 const searchInput = document.getElementById('searchInput');
 const clearSearchBtn = document.getElementById('clearSearchBtn');
 const mainContent = document.getElementById('mainContent');
+const imageViewer = document.getElementById('imageViewer');
+const imageViewerImg = document.getElementById('imageViewerImg');
+
+let imageViewerPreviousTitle = '';
+let imageViewerOpen = false;
+let imageViewerZoomed = false;
+/** @type {{path: string, name: string}[]} */
+let currentImages = [];
+let imageViewerIndex = -1;
 
 // Initialize
 document.addEventListener('DOMContentLoaded', async () => {
@@ -79,6 +88,38 @@ function setupEventListeners() {
 
     revealCurrentFolderBtn.addEventListener('click', revealCurrentFolder);
     trashCurrentFolderBtn.addEventListener('click', confirmTrashCurrentFolder);
+
+    document.addEventListener('keydown', (e) => {
+        if (!imageViewerOpen) return;
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            closeImageViewer();
+            return;
+        }
+        if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            navigateImageViewer(-1);
+            return;
+        }
+        if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            navigateImageViewer(1);
+        }
+    });
+
+    imageViewer.addEventListener('click', (e) => {
+        // Click outside the image (black area) closes, like dismissing an overlay.
+        if (e.target === imageViewer) closeImageViewer();
+    });
+
+    imageViewerImg.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleImageViewerZoom(e);
+    });
+
+    imageViewerImg.addEventListener('load', () => {
+        updateImageViewerCursor();
+    });
 }
 
 function onReturnToPhotoBrowser() {
@@ -447,6 +488,9 @@ function renderFolders(folders) {
 
 function renderImages(images) {
     const imagesSection = document.querySelector('.images-section');
+    currentImages = Array.isArray(images)
+        ? images.map((image) => ({ path: image.path, name: image.name }))
+        : [];
 
     if (images.length === 0) {
         imagesList.innerHTML = '';
@@ -466,7 +510,7 @@ function renderImages(images) {
                         src="/api/thumbnail?path=${encodeURIComponent(image.path)}&size=${THUMBNAIL_API_SIZE}&fit=inside"
                         data-image-path="${escapeHtml(image.path)}"
                         alt="${escapeHtml(image.name)}"
-                        onclick="openImageInNewTab('${escapeForInlineHandlerArg(image.path)}')"
+                        onclick="openImageViewer('${escapeForInlineHandlerArg(image.path)}', '${escapeForInlineHandlerArg(image.name)}', event)"
                         loading="lazy"
                         decoding="async"
                         onload="handleThumbnailLoad(this)"
@@ -567,10 +611,120 @@ function handleThumbnailError(imgEl) {
     }
 }
 
-function openImageInNewTab(imagePath) {
-    pendingThumbnailRefreshPath = imagePath;
+function imageViewerCanZoom() {
+    const img = imageViewerImg;
+    if (!img.naturalWidth || !img.naturalHeight) return false;
+    return img.naturalWidth > window.innerWidth || img.naturalHeight > window.innerHeight;
+}
+
+function updateImageViewerCursor() {
+    if (!imageViewerOpen || !imageViewerImg.naturalWidth) {
+        imageViewerImg.style.cursor = 'default';
+        return;
+    }
+    if (!imageViewerCanZoom()) {
+        imageViewerImg.style.cursor = 'default';
+        return;
+    }
+    imageViewerImg.style.cursor = imageViewerZoomed ? 'zoom-out' : 'zoom-in';
+}
+
+function setImageViewerZoomed(zoomed) {
+    imageViewerZoomed = zoomed;
+    imageViewer.classList.toggle('is-zoomed', zoomed);
+    if (!zoomed) {
+        imageViewer.scrollLeft = 0;
+        imageViewer.scrollTop = 0;
+    }
+    updateImageViewerCursor();
+}
+
+function toggleImageViewerZoom(e) {
+    if (!imageViewerCanZoom() && !imageViewerZoomed) return;
+
+    if (imageViewerZoomed) {
+        setImageViewerZoomed(false);
+        return;
+    }
+
+    const img = imageViewerImg;
+    const rect = img.getBoundingClientRect();
+    const xRatio = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+    const yRatio = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
+
+    setImageViewerZoomed(true);
+
+    // Keep the clicked point under the cursor after switching to natural size.
+    requestAnimationFrame(() => {
+        const naturalW = img.naturalWidth;
+        const naturalH = img.naturalHeight;
+        imageViewer.scrollLeft = Math.max(0, xRatio * naturalW - e.clientX);
+        imageViewer.scrollTop = Math.max(0, yRatio * naturalH - e.clientY);
+    });
+}
+
+function showImageInViewer(imagePath, imageName) {
     const imageUrl = `/api/image?path=${encodeURIComponent(imagePath)}`;
-    window.open(imageUrl, '_blank', 'noopener,noreferrer');
+    setImageViewerZoomed(false);
+    imageViewerImg.src = imageUrl;
+    imageViewerImg.alt = imageName || '';
+    document.title = imageName || imageViewerPreviousTitle || document.title;
+    if (imageViewerImg.complete && imageViewerImg.naturalWidth) {
+        updateImageViewerCursor();
+    }
+}
+
+function openImageViewer(imagePath, imageName, event) {
+    // Cmd+click (macOS) / Ctrl+click (Windows/Linux): open full image in a new tab.
+    if (event && (event.metaKey || event.ctrlKey)) {
+        pendingThumbnailRefreshPath = imagePath;
+        const imageUrl = `/api/image?path=${encodeURIComponent(imagePath)}`;
+        window.open(imageUrl, '_blank', 'noopener,noreferrer');
+        return;
+    }
+
+    const index = currentImages.findIndex((image) => image.path === imagePath);
+    if (index >= 0) {
+        imageViewerIndex = index;
+    } else {
+        currentImages = [{ path: imagePath, name: imageName || '' }];
+        imageViewerIndex = 0;
+    }
+
+    if (!imageViewerOpen) {
+        imageViewerPreviousTitle = document.title;
+        imageViewer.hidden = false;
+        imageViewerOpen = true;
+        document.body.classList.add('image-viewer-open');
+    }
+
+    showImageInViewer(imagePath, imageName);
+}
+
+function navigateImageViewer(delta) {
+    if (!imageViewerOpen || currentImages.length === 0 || imageViewerIndex < 0) return;
+    if (currentImages.length === 1) return;
+
+    const nextIndex = (imageViewerIndex + delta + currentImages.length) % currentImages.length;
+    imageViewerIndex = nextIndex;
+    const image = currentImages[imageViewerIndex];
+    showImageInViewer(image.path, image.name);
+}
+
+function closeImageViewer() {
+    if (!imageViewerOpen) return;
+    imageViewerOpen = false;
+    imageViewerIndex = -1;
+    setImageViewerZoomed(false);
+    imageViewer.hidden = true;
+    imageViewerImg.removeAttribute('src');
+    imageViewerImg.alt = '';
+    imageViewerImg.style.cursor = '';
+    document.body.classList.remove('image-viewer-open');
+    if (imageViewerPreviousTitle) {
+        document.title = imageViewerPreviousTitle;
+        imageViewerPreviousTitle = '';
+    }
 }
 
 async function revealInFileManager(itemPath, isDirectory) {
