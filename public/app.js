@@ -31,6 +31,10 @@ const imageViewerImg = document.getElementById('imageViewerImg');
 let imageViewerPreviousTitle = '';
 let imageViewerOpen = false;
 let imageViewerZoomed = false;
+/** True when openImageViewer pushed a history entry so Back can close the viewer. */
+let imageViewerHistoryPushed = false;
+/** Skip the next popstate reload when Esc/backdrop close calls history.back(). */
+let imageViewerIgnoreNextPopstate = false;
 /** @type {{path: string, name: string}[]} */
 let currentImages = [];
 let imageViewerIndex = -1;
@@ -74,6 +78,29 @@ function setupEventListeners() {
     window.addEventListener('focus', onReturnToPhotoBrowser);
 
     window.addEventListener('popstate', () => {
+        // Esc/backdrop close used history.back() only to drop the viewer entry.
+        if (imageViewerIgnoreNextPopstate) {
+            imageViewerIgnoreNextPopstate = false;
+            return;
+        }
+
+        const imageParam = new URLSearchParams(window.location.search).get('image');
+
+        // Forward (or Back into a viewer URL): reopen the image at this history entry.
+        if (imageParam) {
+            const nameFromState = history.state && history.state.imageName;
+            const nameFromList = currentImages.find((image) => image.path === imageParam)?.name;
+            const fallbackName = imageParam.split('/').filter(Boolean).pop() || imageParam;
+            openImageViewerFromHistory(imageParam, nameFromState || nameFromList || fallbackName);
+            return;
+        }
+
+        // Back from a viewer URL to the listing URL: close overlay only.
+        if (imageViewerOpen) {
+            closeImageViewer({ fromPopstate: true });
+            return;
+        }
+
         applyStateFromUrl();
         syncSearchUiFromState();
         loadContent();
@@ -303,7 +330,7 @@ function pathsEqual(a, b) {
     return na === nb;
 }
 
-function urlForState({ path, search } = {}) {
+function urlForState({ path, search, image } = {}) {
     const pathname = window.location.pathname || '/';
     const params = new URLSearchParams();
 
@@ -313,8 +340,21 @@ function urlForState({ path, search } = {}) {
         params.set('dir', path);
     }
 
+    if (image) {
+        params.set('image', image);
+    }
+
     const qs = params.toString();
     return qs ? `${pathname}?${qs}` : pathname;
+}
+
+/** Listing URL plus `image=` so viewer history entries are distinct and Forward can restore. */
+function viewerHistoryUrl(imagePath) {
+    return urlForState({
+        path: currentPath || rootPath,
+        search: currentSearchQuery || undefined,
+        image: imagePath
+    });
 }
 
 function urlForPath(p) {
@@ -674,6 +714,25 @@ function showImageInViewer(imagePath, imageName) {
     }
 }
 
+function syncImageViewerIndex(imagePath, imageName) {
+    const index = currentImages.findIndex((image) => image.path === imagePath);
+    if (index >= 0) {
+        imageViewerIndex = index;
+        return;
+    }
+    currentImages = [{ path: imagePath, name: imageName || '' }];
+    imageViewerIndex = 0;
+}
+
+function activateImageViewerShell() {
+    if (imageViewerOpen) return;
+    imageViewerPreviousTitle = document.title;
+    imageViewerHistoryPushed = true;
+    imageViewer.hidden = false;
+    imageViewerOpen = true;
+    document.body.classList.add('image-viewer-open');
+}
+
 function openImageViewer(imagePath, imageName, event) {
     // Cmd+click (macOS) / Ctrl+click (Windows/Linux): open full image in a new tab.
     if (event && (event.metaKey || event.ctrlKey)) {
@@ -683,21 +742,31 @@ function openImageViewer(imagePath, imageName, event) {
         return;
     }
 
-    const index = currentImages.findIndex((image) => image.path === imagePath);
-    if (index >= 0) {
-        imageViewerIndex = index;
-    } else {
-        currentImages = [{ path: imagePath, name: imageName || '' }];
-        imageViewerIndex = 0;
-    }
+    syncImageViewerIndex(imagePath, imageName);
 
     if (!imageViewerOpen) {
-        imageViewerPreviousTitle = document.title;
-        imageViewer.hidden = false;
-        imageViewerOpen = true;
-        document.body.classList.add('image-viewer-open');
+        // Distinct URL (adds `image=`) so Forward is not a duplicate listing entry.
+        history.pushState(
+            { imageViewer: true, imagePath, imageName },
+            '',
+            viewerHistoryUrl(imagePath)
+        );
+        activateImageViewerShell();
+    } else {
+        history.replaceState(
+            { imageViewer: true, imagePath, imageName },
+            '',
+            viewerHistoryUrl(imagePath)
+        );
     }
 
+    showImageInViewer(imagePath, imageName);
+}
+
+/** Restore fullscreen view when landing on a history entry that includes `image=`. */
+function openImageViewerFromHistory(imagePath, imageName) {
+    syncImageViewerIndex(imagePath, imageName);
+    activateImageViewerShell();
     showImageInViewer(imagePath, imageName);
 }
 
@@ -708,10 +777,15 @@ function navigateImageViewer(delta) {
     const nextIndex = (imageViewerIndex + delta + currentImages.length) % currentImages.length;
     imageViewerIndex = nextIndex;
     const image = currentImages[imageViewerIndex];
+    history.replaceState(
+        { imageViewer: true, imagePath: image.path, imageName: image.name },
+        '',
+        viewerHistoryUrl(image.path)
+    );
     showImageInViewer(image.path, image.name);
 }
 
-function closeImageViewer() {
+function closeImageViewer({ fromPopstate = false } = {}) {
     if (!imageViewerOpen) return;
     imageViewerOpen = false;
     imageViewerIndex = -1;
@@ -725,6 +799,15 @@ function closeImageViewer() {
         document.title = imageViewerPreviousTitle;
         imageViewerPreviousTitle = '';
     }
+
+    // Esc / backdrop: drop the synthetic history entry without a listing reload.
+    if (!fromPopstate && imageViewerHistoryPushed) {
+        imageViewerHistoryPushed = false;
+        imageViewerIgnoreNextPopstate = true;
+        history.back();
+        return;
+    }
+    imageViewerHistoryPushed = false;
 }
 
 async function revealInFileManager(itemPath, isDirectory) {
