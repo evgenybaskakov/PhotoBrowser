@@ -38,9 +38,18 @@ let imageViewerIgnoreNextPopstate = false;
 /** @type {{path: string, name: string}[]} */
 let currentImages = [];
 let imageViewerIndex = -1;
+/**
+ * After loadContent renders, scroll here when set (Back restore or intentional top).
+ * `undefined` means leave the current window scroll alone.
+ */
+let pendingScrollRestore = undefined;
 
 // Initialize
 document.addEventListener('DOMContentLoaded', async () => {
+    // SPA navigation handles scroll explicitly via history.state.scrollY.
+    if ('scrollRestoration' in history) {
+        history.scrollRestoration = 'manual';
+    }
     await fetchRootPathFromServer();
     applyStateFromUrl();
     syncSearchUiFromState();
@@ -101,6 +110,10 @@ function setupEventListeners() {
             return;
         }
 
+        const savedScrollY = history.state && typeof history.state.scrollY === 'number'
+            ? history.state.scrollY
+            : 0;
+        pendingScrollRestore = savedScrollY;
         applyStateFromUrl();
         syncSearchUiFromState();
         loadContent();
@@ -201,6 +214,23 @@ function clearStaleHoverOverlays() {
     staleHoverTimeoutId = setTimeout(finish, 5000);
 }
 
+/** Persist current scroll on the active history entry before pushing a new one. */
+function saveScrollToCurrentHistory() {
+    const prev = history.state && typeof history.state === 'object' ? history.state : {};
+    history.replaceState({ ...prev, scrollY: window.scrollY }, '', window.location.href);
+}
+
+function restoreScrollPosition(scrollY) {
+    const y = Math.max(0, Number(scrollY) || 0);
+    const apply = () => window.scrollTo(0, y);
+    apply();
+    // Folder covers/images can change layout after the first paint.
+    requestAnimationFrame(() => {
+        apply();
+        requestAnimationFrame(apply);
+    });
+}
+
 async function loadContent() {
     foldersList.innerHTML = '<div class="loading">Loading folders...</div>';
     if (!currentSearchQuery) {
@@ -210,15 +240,20 @@ async function loadContent() {
     try {
         if (currentSearchQuery) {
             await loadSearchContent();
-            return;
+        } else {
+            await loadFolderContent();
         }
-
-        await loadFolderContent();
     } catch (error) {
         console.error('Error loading content:', error);
         foldersList.innerHTML = '<div class="empty-message">Error loading folders</div>';
         imagesList.innerHTML = '<div class="empty-message">Error loading images</div>';
         updateSearchResultsUi(false);
+    }
+
+    if (pendingScrollRestore !== undefined) {
+        const y = pendingScrollRestore;
+        pendingScrollRestore = undefined;
+        restoreScrollPosition(y);
     }
 }
 
@@ -246,7 +281,8 @@ async function loadFolderContent() {
 
     if (!pathsEqual(pathToLoad, currentPath)) {
         currentPath = pathToLoad;
-        history.replaceState(null, '', urlForState({ path: currentPath }));
+        const prev = history.state && typeof history.state === 'object' ? history.state : {};
+        history.replaceState({ ...prev }, '', urlForState({ path: currentPath }));
     }
 
     const data = await response.json();
@@ -286,13 +322,16 @@ function performSearch(query) {
     const trimmed = String(query).trim();
     if (!trimmed) return;
 
+    saveScrollToCurrentHistory();
     currentSearchQuery = trimmed;
     syncSearchUiFromState();
-    history.pushState(null, '', urlForState({ search: trimmed }));
+    history.pushState({ scrollY: 0 }, '', urlForState({ search: trimmed }));
+    pendingScrollRestore = 0;
     loadContent();
 }
 
 function clearSearch() {
+    saveScrollToCurrentHistory();
     currentSearchQuery = null;
     syncSearchUiFromState();
 
@@ -300,7 +339,8 @@ function clearSearch() {
         currentPath = rootPath;
     }
 
-    history.pushState(null, '', urlForState({ path: currentPath }));
+    history.pushState({ scrollY: 0 }, '', urlForState({ path: currentPath }));
+    pendingScrollRestore = 0;
     loadContent();
 }
 
@@ -462,10 +502,12 @@ function confirmTrashCurrentFolder() {
 
 function navigateTo(path) {
     console.log('Navigating to:', path);
+    saveScrollToCurrentHistory();
     currentPath = path;
     currentSearchQuery = null;
     syncSearchUiFromState();
-    history.pushState(null, '', urlForPath(path));
+    history.pushState({ scrollY: 0 }, '', urlForPath(path));
+    pendingScrollRestore = 0;
     loadContent();
 }
 
@@ -745,6 +787,8 @@ function openImageViewer(imagePath, imageName, event) {
     syncImageViewerIndex(imagePath, imageName);
 
     if (!imageViewerOpen) {
+        // Keep listing scroll on the previous history entry for Back from the viewer.
+        saveScrollToCurrentHistory();
         // Distinct URL (adds `image=`) so Forward is not a duplicate listing entry.
         history.pushState(
             { imageViewer: true, imagePath, imageName },
@@ -891,11 +935,13 @@ async function deleteItem() {
         closeDeleteModal();
 
         if (navigateUpAfter) {
+            saveScrollToCurrentHistory();
             const parentPath = getParentPath();
             currentPath = parentPath;
             currentSearchQuery = null;
             syncSearchUiFromState();
-            history.pushState(null, '', urlForPath(parentPath));
+            history.pushState({ scrollY: 0 }, '', urlForPath(parentPath));
+            pendingScrollRestore = 0;
         }
 
         loadContent();
